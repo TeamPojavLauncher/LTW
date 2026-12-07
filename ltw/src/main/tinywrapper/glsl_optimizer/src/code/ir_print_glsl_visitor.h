@@ -49,6 +49,7 @@ public:
 		void* mem_ctx;
 		bool	main_function_done;
         bool enable_nan_check;
+		hash_table* image_access;
 	};
 
 public:
@@ -71,11 +72,13 @@ public:
    void newline_indent();
    void newline_deindent();
    void print_var_name(ir_variable* v);
+   void print_generic_layout_block(ir_variable* v);
    const char *unique_name(ir_variable *var);
    void emit_assignment_part(ir_dereference* lhs, ir_rvalue* rhs, unsigned write_mask, ir_rvalue* dstIndex);
    bool can_emit_canonical_for(loop_variable_state *ls);
    bool emit_canonical_for(ir_loop* ir);
    bool try_print_array_assignment(ir_dereference* lhs, ir_rvalue* rhs);
+   void print_function_header(ir_function_signature* sig);
 
    virtual void visit(ir_rvalue *);
    virtual void visit(ir_variable *);
@@ -100,6 +103,7 @@ public:
    virtual void visit(ir_end_primitive *);
    virtual void visit(ir_barrier *);
    void visit_uniform_block(ir_variable* var);
+   void visit_interface_block(ir_variable* var);
 
 public:
 	int mode = 1;
@@ -117,6 +121,7 @@ public:
 	bool previous_skipped = false;
 	int uses_texlod_impl = 0; // 3 bits per tex_dimension, bit set for each precision if any texture sampler needs the GLES2 lod workaround.
 	int uses_texlodproj_impl = 0; // 3 bits per tex_dimension, bit set for each precision if any texture sampler needs the GLES2 lod workaround.
+    int get_binding_base(const ir_variable::ir_variable_data &data) const;
 };
 
 #endif /* IR_PRINT_GLSL_VISITOR_H */

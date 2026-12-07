@@ -184,6 +184,9 @@ char * GlslConvert::Optimize(
 			if (!state->translation_unit.is_empty())
 				_mesa_ast_to_hir(ir, state);
 
+            if(!state->error)
+                _mesa_set_shader_inout_layout(shader, state);
+
 			if (!state->error)
 			{
 				// Link built-in functions
@@ -228,8 +231,14 @@ char * GlslConvert::Optimize(
 						}
 					}
 
+					// Prevent optimization passes from removing unused shader inputs/outputs
+      					foreach_in_list(ir_instruction, node, ir) {
+         					ir_variable* var = node->as_variable();
+         					if (var && (var->data.mode == ir_var_shader_in || var->data.mode == ir_var_shader_out))
+            						var->data.always_active_io = true;
+      					}
 					// Do optimization post-link
-                    apply_optimizations(ir, linked, &compileOptions);
+                    			apply_optimizations(ir, linked, &compileOptions, (gl_shader_stage) vShaderType);
 
 
 					validate_ir_tree(ir);
@@ -314,7 +323,8 @@ char * GlslConvert::Optimize(
 void GlslConvert::apply_optimizations(
         struct  exec_list *vIr,
         bool linked,
-        gl_shader_compiler_options* vCompilerFlags
+        gl_shader_compiler_options* vCompilerFlags,
+        gl_shader_stage vShaderType
 ) {
    unsigned int passes = 0;
 	while (passes < 1){
@@ -325,6 +335,7 @@ void GlslConvert::apply_optimizations(
       lower_discard(vIr);
       lower_discard_flow(vIr);
       lower_instructions(vIr, false, false);
+      lower_variable_index_to_cond_assign(vShaderType, vIr, true, true, true, true);
    }
 }
 
@@ -385,12 +396,14 @@ void GlslConvert::InitContext(struct gl_context* ctx, ApiTarget api, int vGlslVe
 	ctx->Const.Program[MESA_SHADER_COMPUTE].MaxCombinedUniformComponents = 1024;
 	ctx->Const.Program[MESA_SHADER_COMPUTE].MaxInputComponents = 0; /* not used */
 	ctx->Const.Program[MESA_SHADER_COMPUTE].MaxOutputComponents = 0; /* not used */
-	ctx->Const.Program[MESA_SHADER_COMPUTE].MaxAtomicBuffers = 8;
-	ctx->Const.Program[MESA_SHADER_COMPUTE].MaxAtomicCounters = 8;
-	ctx->Const.Program[MESA_SHADER_COMPUTE].MaxImageUniforms = 8;
-	ctx->Const.Program[MESA_SHADER_COMPUTE].MaxUniformBlocks = 64;
-    ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxUniformBlocks = 64;
-    ctx->Const.Program[MESA_SHADER_VERTEX].MaxUniformBlocks = 64;
+
+    for (auto & stage : ctx->Const.Program) {
+        stage.MaxUniformBlocks = 64;
+        stage.MaxShaderStorageBlocks = 16;
+        stage.MaxImageUniforms = 8;
+        stage.MaxAtomicBuffers = 8;
+        stage.MaxAtomicCounters = 8;
+    }
 
 	switch (ctx->Const.GLSLVersion) {
 	case 100:

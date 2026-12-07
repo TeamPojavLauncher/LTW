@@ -16,9 +16,30 @@
 #include "egl.h"
 #include "glformats.h"
 #include "main.h"
-#include "swizzle.h"
+#include "unpack.h"
 #include "libraryinternal.h"
 #include "env.h"
+
+#if defined(GIT_HASH) && defined(GIT_BRANCH)
+#define GL_VERSION_STRING "%u.%u OpenLTW git-" GIT_HASH " [" GIT_BRANCH "] (" BUILD_DATE ")"
+#else
+#define GL_VERSION_STRING "%u.%u OpenLTW local build (" BUILD_DATE ")"
+#endif
+
+static unsigned int gl_major = 3;
+static unsigned int gl_minor = 3;
+
+static bool extract_gl_version(const char* version) {
+    if(!version) return false;
+    unsigned int major, minor;
+    sscanf(version, "%u.%u", &major, &minor);
+    if((major < 2 || major > 4) || minor > 9) {
+        return false;
+    }
+    gl_major = major;
+    gl_minor = minor;
+    return true;
+}
 
 void glClearDepth(GLdouble depth) {
     if(!current_context) return;
@@ -166,11 +187,72 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei widt
         current_context->proxy_width = ((width<<level)>current_context->maxTextureSize)?0:width;
         current_context->proxy_height = ((height<<level)>current_context->maxTextureSize)?0:height;
         current_context->proxy_intformat = internalformat;
-    } else {
-        if(data != NULL) swizzle_process_upload(target, &format, &type);
-        pick_internalformat(&internalformat, &type, &format, &data);
-        es3_functions.glTexImage2D(target, level, internalformat, width, height, border, format, type, data);
+        return;
     }
+
+    // No data, just initialization
+    if(data == NULL) {
+        make_format_non_generic(&internalformat, &type, &format);
+        pick_store_format(&internalformat, &type, &format);
+        es3_functions.glTexImage2D(target, level, internalformat, width, height, border, format, type, data);
+        return;
+    }
+
+    // See if we can send off the data straight into the texture
+    GLenum ogtype = type, ogformat = format;
+    bool trivially_generic = !make_format_non_generic(&internalformat, &type, &format);
+    bool trivial_upload_params = !current_context->unpack.swap_bytes;
+    if(trivial_upload_params && trivially_generic && is_unpack_compatible(internalformat, format, type)) {
+        apply_unpack_state_to_hw(&current_context->unpack);
+        es3_functions.glTexImage2D(target, level, internalformat, width, height, border, format, type, data);
+        return;
+    }
+
+    // Otherwise, try converting
+    pick_store_format(&internalformat, &type, &format);
+    GLvoid* newdata = NULL;
+    convert_texture2d(ogtype, ogformat, width, height, data, type, format, &newdata);
+    if(newdata == NULL) {
+        printf("LTW WARN: did not convert %x %x -> %x %x, initializing with no data\n", ogtype, ogformat, type, format);
+        es3_functions.glTexImage2D(target, level, internalformat, width, height, 0, format, type, NULL);
+    }else {
+        apply_default_state_to_hw();
+        es3_functions.glTexImage2D(target, level, internalformat, width, height, 0, format, type, newdata);
+        free(newdata);
+    }
+}
+
+// This is dumb but might be enough for our usecases
+void glTexImage3D(GLenum target,
+                  GLint level,
+                  GLint internalformat,
+                  GLsizei width,
+                  GLsizei height,
+                  GLsizei depth,
+                  GLint border,
+                  GLenum format,
+                  GLenum type,
+                  const GLvoid *data) {
+    if (!current_context) return;
+    apply_unpack_state_to_hw(&current_context->unpack);
+    es3_functions.glTexImage3D(target, level, internalformat, width, height, depth, border, format,
+                               type, data);
+}
+
+void glTexSubImage3D(GLenum target,
+                     GLint level,
+                     GLint xoffset,
+                     GLint yoffset,
+                     GLint zoffset,
+                     GLsizei width,
+                     GLsizei height,
+                     GLsizei depth,
+                     GLenum format,
+                     GLenum type,
+                     const void * data) {
+    if(!current_context) return;
+    apply_unpack_state_to_hw(&current_context->unpack);
+    es3_functions.glTexSubImage3D(target, level, xoffset, yoffset, zoffset, width, height, depth, format, type, data);
 }
 
 INTERNAL bool filter_params_integer(GLenum target, GLenum pname, GLint param) {
@@ -188,6 +270,31 @@ INTERNAL bool filter_params_float(GLenum target, GLenum pname, GLfloat param) {
     }
     return true;
 }
+
+static void remove_mipmaps(GLenum pname, GLint* param) {
+    if(pname != GL_TEXTURE_MIN_FILTER) return;
+    switch (*param) {
+        case GL_NEAREST_MIPMAP_NEAREST:
+        case GL_NEAREST_MIPMAP_LINEAR:
+            *param = GL_NEAREST;
+            break;
+        case GL_LINEAR_MIPMAP_NEAREST:
+        case GL_LINEAR_MIPMAP_LINEAR:
+            *param = GL_LINEAR;
+            break;
+    }
+}
+
+static void make_depthtex_nearest(GLenum target, GLenum pname, GLint *param) {
+    if(!current_context->es31) return;
+    if(pname != GL_TEXTURE_MIN_FILTER && pname != GL_TEXTURE_MAG_FILTER) return;
+    GLint depth_type = GL_NONE;
+    es3_functions.glGetTexLevelParameteriv(target, 0, GL_TEXTURE_DEPTH_TYPE, &depth_type);
+    if(depth_type != GL_NONE) {
+        *param = GL_NEAREST;
+    }
+}
+
 void glTexParameterf( 	GLenum target,
                          GLenum pname,
                          GLfloat param) {
@@ -202,7 +309,8 @@ void glTexParameteri( 	GLenum target,
     if(!current_context) return;
     if(!filter_params_integer(target, pname, param)) return;
     if(!filter_params_float(target, pname, (GLfloat)param)) return;
-    swizzle_process_swizzle_param(target, pname, &param);
+    //remove_mipmaps(pname, &param);
+    make_depthtex_nearest(target, pname, &param);
     es3_functions.glTexParameteri(target, pname, param);
 }
 
@@ -220,7 +328,8 @@ void glTexParameteriv( 	GLenum target,
     if(!current_context) return;
     if(!filter_params_integer(target, pname, *params)) return;
     if(!filter_params_float(target, pname, (GLfloat)*params)) return;
-    swizzle_process_swizzle_param(target, pname, params);
+    //remove_mipmaps(pname, params);
+    make_depthtex_nearest(target, pname, params);
     es3_functions.glTexParameteriv(target, pname, params);
 }
 static bool trigger_gltexparameteri = false;
@@ -235,7 +344,6 @@ void glTexParameterIiv( 	GLenum target,
         }
         return;
     }
-    swizzle_process_swizzle_param(target, pname, params);
 }
 
 void glTexParameterIuiv( 	GLenum target,
@@ -249,7 +357,6 @@ void glTexParameterIuiv( 	GLenum target,
         }
         return;
     }
-    swizzle_process_swizzle_param(target, pname, params);
 }
 
 void glRenderbufferStorage(	GLenum target,
@@ -303,15 +410,20 @@ const GLubyte* glGetStringi(GLenum name, GLuint index) {
     }
 }
 
+static char* gl_version;
+
 const GLubyte* glGetString(GLenum name) {
     if(!current_context) return NULL;
     switch(name) {
         case GL_VERSION:
-            return (const GLubyte*)"3.3 OpenLTW (Built on: "__DATE__"/"__TIME__")";
+            if(!gl_version) {
+                asprintf(&gl_version, GL_VERSION_STRING, gl_major, gl_minor);
+            }
+            return (const GLubyte*)gl_version;
         case GL_SHADING_LANGUAGE_VERSION:
             return (const GLubyte*)"4.60 LTW";
         case GL_VENDOR:
-            return (const GLubyte*)"artDev, SerpentSpirale, CADIndie";
+            return (const GLubyte*)"MojoLauncher";
         case GL_EXTENSIONS:
             if(current_context->extensions_string != NULL) return (const GLubyte*)current_context->extensions_string;
             return (const GLubyte*)es3_functions.glGetString(GL_EXTENSIONS);
@@ -418,10 +530,10 @@ void glGetIntegerv(GLenum pname, GLint* data) {
     if(!current_context) return;
     switch (pname) {
         case GL_MAJOR_VERSION:
-            *data = 3;
+            *data = (GLint) gl_major;
             return;
         case GL_MINOR_VERSION:
-            *data = 3;
+            *data = (GLint) gl_minor;
             return;
         case GL_NUM_EXTENSIONS:
             es3_functions.glGetIntegerv(pname, data);
@@ -456,10 +568,6 @@ void glDepthRange(GLdouble nearVal,
 void glDeleteTextures(GLsizei n, const GLuint *textures) {
     if(!current_context) return;
     es3_functions.glDeleteTextures(n, textures);
-    for(int i = 0; i < n; i++) {
-        void* tracker = unordered_map_remove(current_context->texture_swztrack_map, (void*)textures[i]);
-        free(tracker);
-    }
 }
 
 static bool buf_tex_trigger = false;
@@ -492,6 +600,58 @@ void glTexBufferRangeARB(GLenum target, GLenum internalFormat, GLuint buffer, GL
     glTexBufferRange(target, internalFormat, buffer, offset, size);
 }
 
+void glClearTexImage(GLuint texture,
+                     GLint level,
+                     GLenum format,
+                     GLenum type,
+                     const void * data) {
+    if(!current_context) return;
+    static const GLint zero_clear_color[4] = { 0, 0, 0, 0 };
+    if(!data) data = zero_clear_color;
+    if(current_context->clear_texture) {
+        es3_functions.glClearTexImageEXT(texture, level, format, type, data);
+        return;
+    }
+    framebuffer_copier_t* copier = &current_context->framebuffer_copier;
+    if(!copier->ready) return;
+
+    es3_functions.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, copier->tempfb);
+    es3_functions.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, level);
+    es3_functions.glClearBufferiv(GL_COLOR, 0, data);
+    es3_functions.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+}
+
+void glClearTexImageARB(GLuint texture, GLint level, GLenum format, GLenum type, const void * data) {
+    glClearTexImage(texture, level, format, type, data);
+}
+
+// TODO: implement this
+void glClearTexSubImage(uint texture, int level,
+                      int xoffset, int yoffset, int zoffset,
+                      GLsizei width, GLsizei height, GLsizei depth,
+                      GLenum format, GLenum type,
+                      const void * data) {
+    static const GLint zero_clear_color[4] = { 0, 0, 0, 0 };
+    if(!data) data = zero_clear_color;
+    if(current_context && current_context->clear_texture) {
+        es3_functions.glClearTexSubImageEXT(texture, level, xoffset, yoffset, zoffset, width, height, depth, format, type, data);
+        return;
+    }
+    static bool user_warned = false;
+    if(!user_warned) {
+        printf("LTW: glClearTexSubImage emulation is currently not supported\n");
+        user_warned = true;
+    }
+}
+
+void glClearTexSubImageARB(uint texture, int level,
+                        int xoffset, int yoffset, int zoffset,
+                        GLsizei width, GLsizei height, GLsizei depth,
+                        GLenum format, GLenum type,
+                        const void * data) {
+    glClearTexSubImage(texture, level, xoffset, yoffset, zoffset, width, height, depth, format, type, data);
+}
+
 static bool noerror;
 
 __attribute((constructor)) void init_noerror() {
@@ -499,6 +659,8 @@ __attribute((constructor)) void init_noerror() {
     debug = env_istrue("LTW_DEBUG");
     never_flush_buffers = env_istrue_d("LTW_NEVER_FLUSH_BUFFERS", true);
     coherent_dynamic_storage = env_istrue_d("LTW_COHERENT_DYNAMIC_STORAGE", true);
+    bool version_overriden = extract_gl_version(getenv("MESA_GL_VERSION_OVERRIDE"));
+    if(version_overriden) printf("LTW will override exposed OpenGL version to %u.%u\n", gl_major, gl_minor);
     if(!noerror) printf("LTW will NOT ignore GL errors. This may break mods, consider yourself warned.\n");
     if(coherent_dynamic_storage) printf("LTW will force dynamic storage buffers to be coherent.\n");
     if(debug) printf("LTW will allow GL_DEBUG_OUTPUT to be enabled. Expect massive logs.\n");

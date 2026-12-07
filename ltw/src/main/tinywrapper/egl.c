@@ -33,13 +33,12 @@ static bool init_context(context_t* tw_context) {
     if(!tw_context->framebuffer_map) goto fail_dealloc;
     tw_context->program_map = alloc_intmap_safe();
     if(!tw_context->program_map) goto fail_dealloc;
-    tw_context->texture_swztrack_map = alloc_intmap_safe();
-    if(!tw_context->texture_swztrack_map) goto fail_dealloc;
     for(int i = 0; i < MAX_BOUND_BASEBUFFERS; i++) {
         unordered_map *map = alloc_intmap_safe();
         if(!map) goto fail_dealloc;
         tw_context->bound_basebuffers[i] = map;
     }
+    tw_context->unpack.alignment = 4;
     return true;
 
     fail_dealloc:
@@ -53,8 +52,6 @@ static bool init_context(context_t* tw_context) {
         unordered_map_free(tw_context->framebuffer_map);
     if(tw_context->program_map)
         unordered_map_free(tw_context->program_map);
-    if(tw_context->texture_swztrack_map)
-        unordered_map_free(tw_context->texture_swztrack_map);
     fail:
     return false;
 }
@@ -63,7 +60,6 @@ static void free_context(context_t* tw_context) {
     unordered_map_free(tw_context->shader_map);
     unordered_map_free(tw_context->program_map);
     unordered_map_free(tw_context->framebuffer_map);
-    unordered_map_free(tw_context->texture_swztrack_map);
     if(tw_context->extensions_string != NULL) free(tw_context->extensions_string);
     if(tw_context->nextras != 0 && tw_context->extra_extensions_array != NULL) {
         for(int i = 0; i < tw_context->nextras; i++) {
@@ -122,8 +118,28 @@ void build_extension_string(context_t* context) {
     // Required by Iris. Indexed variants are available since ES3.2 or with OES/EXT_draw_buffers_indexed extensions
     if(context->blending.available)
         add_extra_extension(context, &length, "GL_ARB_draw_buffers_blend");
+    add_extra_extension(context, &length, "GL_ARB_clear_texture");
     // Used by Minecraft for the GPU usage counter (see Blaze3D TimerQuery)
     add_extra_extension(context, &length, "GL_ARB_timer_query");
+    if(context->multidraw_indirect) {
+        add_extra_extension(context, &length, "GL_ARB_draw_indirect"); // Well, duh, we already should support it
+        add_extra_extension(context, &length, "GL_ARB_multi_draw_indirect");
+    }
+    // Additionally required by Minecraft for multidraw indirect rendering path
+    // Only ANGLE exposes this extension from what I know
+    if(context->base_instance) {
+        add_extra_extension(context, &length, "GL_ARB_base_instance");
+    }
+    // Used by Minecraft for the GPU usage counter
+    if(context->timer_query)
+        add_extra_extension(context, &length, "GL_ARB_timer_query");
+    // Compute shaders are ES3.1+. No reason to support older devices
+    if(context->es31) {
+        add_extra_extension(context, &length, "GL_ARB_shader_image_load_store");
+        // Do we even implement enough features for it?
+        add_extra_extension(context, &length, "GL_ARB_shader_storage_buffer_object");
+        add_extra_extension(context, &length, "GL_ARB_compute_shader");
+    }
     // More extensions are possible, but will need way more wraps and tracking.
     fin_extra_extensions(context, length);
 }
@@ -153,6 +169,8 @@ static void find_esversion(context_t* context) {
     if(strstr(extensions, "GL_EXT_buffer_storage")) context->buffer_storage = true;
     if(strstr(extensions, "GL_EXT_texture_buffer")) context->buffer_texture_ext = true;
     if(strstr(extensions, "GL_EXT_multi_draw_indirect")) context->multidraw_indirect = true;
+    if(strstr(extensions, "GL_EXT_base_instance")) context->base_instance = true;
+    if(strstr(extensions, "GL_EXT_clear_texture")) context->clear_texture = true;
 
     // EXT_disjoint_timer_query provides accurate int64 timer queries
     // on Core Profile it's ARB_timer_query instead
